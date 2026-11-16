@@ -51,13 +51,6 @@ public:
     virtual unsigned attach_generic(std::uint16_t,const std::string&){throw std::runtime_error("Generic USB import unavailable");}
     virtual bool verify_owned_generic(unsigned,std::uint16_t,const std::string&,bool=true){return false;}
     virtual void detach_generic(unsigned,std::uint16_t,const std::string&){throw std::runtime_error("Generic USB detach unavailable");}
-    virtual unsigned attach(std::uint16_t local_port,const std::string& bus,const std::string& serial)=0;
-    virtual bool verify_owned(unsigned port,std::uint16_t local_port,const std::string& bus,const std::string& serial)=0;
-    // Caller must have completed a device-specific successful PnP eject first.
-    virtual void detach_ejected(unsigned port,std::uint16_t local_port,const std::string& bus,const std::string& serial)=0;
-    // Interrupted teardown: exact process-owned port/URI/nonce only. This does
-    // not claim destination flush or authorize a clean-eject receipt.
-    virtual void detach_interrupted(unsigned,std::uint16_t,const std::string&,const std::string&){throw std::runtime_error("Interrupted import detach is unavailable");}
 };
 std::unique_ptr<ImportRunner> native_import_runner();
 }

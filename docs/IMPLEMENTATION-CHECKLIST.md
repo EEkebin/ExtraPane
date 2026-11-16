@@ -1,5 +1,24 @@
 # Resource-sharing implementation checklist
 
+## Fixes after 2026.11.09: Android pause crash, refresh loop, USB storage import
+
+- [x] Android crashed whenever the activity paused while discoverable (screen
+  lock): `PeerBeacon.close()` sent its withdrawal datagram on the UI thread
+  (`NetworkOnMainThreadException`, four crashes in the Pixel 8a log on
+  2026-11-15). The worker now sends it and closes the sockets. A host check with
+  a stub service confirmed the send leaves the calling thread.
+- [x] Android republished its offers and rebuilt its resource list on every
+  adaptive refresh-rate switch (the Pixel 8a alternates 60/120 Hz). Offers now
+  use the highest supported rate at the current size, which does not change.
+- [x] Windows storage import uses the port-to-driver-key mapping instead of the
+  serial override; the serial-scoped import entry points were removed.
+- [x] The peer workspace logs USB lifecycle lines to `usb.log` and surfaces the
+  source helper's reason instead of "Native resource ended".
+- [ ] Not yet compiled for Android or Windows (no SDK/compiler on the
+  development PC after its reinstall); CI must build both. Flash-drive import,
+  eject and return need a hardware retest, and lock/unlock needs a retest on
+  the phone.
+
 ## Stable release and delivery: 2026.11.09
 
 - [x] Remove verified suffixes and gateway-route description lines from device and

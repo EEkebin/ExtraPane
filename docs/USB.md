@@ -14,6 +14,11 @@ repeat hardware test after fixing an exporter shutdown race. Its original HID
 nodes were healthy afterward, with no remaining binding or generic lease. Other
 hardware, raw USB audio and crash recovery still require physical testing. See the
 [implementation checklist](IMPLEMENTATION-CHECKLIST.md) for the current gate.
+Storage import now uses the same port-to-driver-key mapping. It previously
+attached with the pinned client's serial override and searched for that serial;
+in a flash-drive attempt the source exported the drive but the receiving PC's
+PnP log recorded no USB storage device at all. The replacement is compiled
+evidence only until a flash drive is retested on hardware.
 Android, Linux and macOS do not gain generic USB forwarding from this Windows
 implementation. Existing microphone, camera and speaker streaming stays separate.
 
@@ -352,6 +357,11 @@ the exact imported disk or supported non-storage device. EPUS v4 binds the
 storage/generic kind to the offer and eject receipt; older helpers are rejected
 before export rather than silently falling back. A missing device, identity mismatch or flush failure
 must not be described as an open-file veto.
+
+The Devices/Resources workspace now records the same USB lifecycle lines
+(`source` and `receiver` roles), including receiver enumeration errors that it
+previously discarded, and shows the source helper's stated reason when a
+transfer ends.
 
 Windows retains bounded USB diagnostics in
 `%LOCALAPPDATA%\ExtraPane\logs\usb.log` and one rotated file (256 KiB each).

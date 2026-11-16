@@ -40,7 +40,6 @@ struct Com{HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);Com(){che
 struct Handle{HANDLE value=INVALID_HANDLE_VALUE;explicit Handle(HANDLE h):value(h){}~Handle(){if(value!=INVALID_HANDLE_VALUE&&value)CloseHandle(value);}Handle(const Handle&)=delete;};
 bool same(const std::wstring& a,const std::wstring& b){return CompareStringOrdinal(a.c_str(),static_cast<int>(a.size()),b.c_str(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;}
 std::string hex(std::span<const std::uint8_t> bytes){std::string out;for(auto b:bytes){out+="0123456789abcdef"[b>>4];out+="0123456789abcdef"[b&15];}return out;}
-std::string virtual_serial(){std::string value;while(value.size()<15){std::array<std::uint8_t,32> bytes{};check(BCryptGenRandom(nullptr,bytes.data(),static_cast<ULONG>(bytes.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0,"Cannot create imported device identity");for(auto byte:bytes)if(byte<252&&value.size()<15)value+="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[byte%36];}return value;}
 std::string clean(std::string text){for(auto& c:text)if(static_cast<unsigned char>(c)<32)c=' ';return text.substr(0,1024);}
 Inventory current_inventory(){auto runner=native_host_runner();const auto devices=runner->devices();return inventory([&](const std::wstring& id)->std::optional<bool>{std::optional<bool> result;for(const auto& d:devices)if(same(id,d.instance_id)){if(result)return {};result=d.forced||d.attached||!d.binding_id.empty();}return result;});}
 // Already-online records from a failed preparation may be retired without
@@ -87,15 +86,8 @@ public:std::unique_ptr<StorageHandles> base=native_storage_handles();bool locked
 };
 std::wstring node_id(DEVINST node){wchar_t value[MAX_DEVICE_ID_LEN]{};check(CM_Get_Device_IDW(node,value,MAX_DEVICE_ID_LEN,0)==CR_SUCCESS,"USB device identity unavailable");return value;}
 std::vector<wchar_t> property(DEVINST node,ULONG key){ULONG type=0,size=0;auto result=CM_Get_DevNode_Registry_PropertyW(node,key,&type,nullptr,&size,0);check(result==CR_BUFFER_SMALL&&size>0&&size<=65536,"USB ancestor property unavailable");std::vector<wchar_t> bytes(size/2+2,0);check(CM_Get_DevNode_Registry_PropertyW(node,key,&type,bytes.data(),&size,0)==CR_SUCCESS&&(type==REG_SZ||type==REG_MULTI_SZ),"USB ancestor property invalid");return bytes;}
-bool ude_ancestor(DEVINST node){for(unsigned depth=0;depth<32;++depth){DEVINST parent=0;if(CM_Get_Parent(&parent,node,0)!=CR_SUCCESS)return false;node=parent;try{auto ids=property(node,CM_DRP_HARDWAREID);bool matched=false;for(std::size_t at=0;at<ids.size()&&ids[at];){std::wstring id(ids.data()+at);if(same(id,L"ROOT\\USBIP_WIN2\\UDE"))matched=true;at+=id.size()+1;}if(matched){auto service=property(node,CM_DRP_SERVICE);return same(service.data(),L"usbip2_ude");}}catch(...){}}return false;}
 void verify_volume_disk(HANDLE handle,DWORD disk_number){
     VOLUME_DISK_EXTENTS extents{};DWORD bytes=0;check(DeviceIoControl(handle,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,nullptr,0,&extents,sizeof(extents),&bytes,nullptr)&&bytes>=sizeof(extents)&&extents.NumberOfDiskExtents==1&&extents.Extents[0].DiskNumber==disk_number&&extents.Extents[0].StartingOffset.QuadPart>=0&&extents.Extents[0].ExtentLength.QuadPart>0,"Destination volume no longer belongs exclusively to the owned disk");
-}
-DEVINST own_node(const Offer& offer,const std::string& serial){
-    const auto set=SetupDiGetClassDevsW(nullptr,L"USB",nullptr,DIGCF_ALLCLASSES|DIGCF_PRESENT);check(set!=INVALID_HANDLE_VALUE,"Cannot enumerate imported USB node");struct Set{HDEVINFO value;~Set(){SetupDiDestroyDeviceInfoList(value);}}cleanup{set};
-    std::wostringstream prefix;prefix<<L"USB\\VID_"<<std::uppercase<<std::hex<<std::setfill(L'0')<<std::setw(4)<<offer.vendor<<L"&PID_"<<std::setw(4)<<offer.product;const std::wstring suffix(serial.begin(),serial.end());DEVINST found=0;
-    for(DWORD i=0;i<4096;++i){SP_DEVINFO_DATA device{sizeof(device)};if(!SetupDiEnumDeviceInfo(set,i,&device)){check(GetLastError()==ERROR_NO_MORE_ITEMS,"USB node enumeration failed");break;}const auto id=node_id(device.DevInst);const auto slash=id.rfind(L'\\');if(slash==id.npos||!same(id.substr(slash+1),suffix)||id.size()<prefix.str().size()||!same(id.substr(0,prefix.str().size()),prefix.str()))continue;if(!ude_ancestor(device.DevInst))continue;check(!found,"Imported USB identity is ambiguous");found=device.DevInst;}
-    check(found!=0,"Owned imported USB device has not appeared; retry eject after enumeration");return found;
 }
 std::wstring unique_ude_controller(){
     const auto devices=SetupDiGetClassDevsW(nullptr,L"ROOT",nullptr,DIGCF_PRESENT|DIGCF_ALLCLASSES);
@@ -119,6 +111,9 @@ bool below_controller(DEVINST node,const std::wstring& controller){
     for(unsigned depth=0;depth<32;++depth){DEVINST parent=0;const auto result=CM_Get_Parent(&parent,node,0);if(result!=CR_SUCCESS){check(result==CR_NO_SUCH_DEVNODE,"Cannot inspect USB controller ancestry");return false;}node=parent;if(same(node_id(node),controller))return true;}throw std::runtime_error("USB controller ancestry exceeds limit");
 }
 DEVINST generic_node(unsigned port,const Offer& offer){
+    // Storage and non-storage imports both use this mapping. Storage used to
+    // attach with the pinned client's serial override and then search for that
+    // serial; on hardware the flash drive never appeared on the receiver.
     // Pinned USBip assigns its globally unique port directly to UDECX's USB2
     // or USB3 root-hub connection index. Query that hub's driver key rather
     // than relying on the pinned driver's broken serial-override handling.
@@ -163,10 +158,9 @@ DEVINST generic_node(unsigned port,const Offer& offer){
     }
     check(same(unique_ude_controller(),controller),"USB controller changed during ownership validation");check(complete,"USB root hub enumeration exceeded limit");check(found,"Owned imported USB port has no unique PnP device yet");return found;
 }
-bool verified_import(ImportRunner& runner,unsigned port,std::uint16_t local,const Offer& offer,const std::string& serial){return offer.kind==DeviceKind::storage?runner.verify_owned(port,local,offer.bus,serial):runner.verify_owned_generic(port,local,offer.bus);}
-DEVINST imported_node(unsigned port,const Offer& offer,const std::string& serial){return offer.kind==DeviceKind::storage?own_node(offer,serial):generic_node(port,offer);}
-Disk owned_disk(const Offer& offer,const std::string& serial){
-    DEVINST node=0;try{node=own_node(offer,serial);}catch(const std::exception& error){throw EjectFailure(TunnelControl::return_not_ready,error.what());}
+bool verified_import(ImportRunner& runner,unsigned port,std::uint16_t local,const Offer& offer){return runner.verify_owned_generic(port,local,offer.bus);}
+Disk owned_disk(unsigned port,const Offer& offer){
+    DEVINST node=0;try{node=generic_node(port,offer);}catch(const std::exception& error){throw EjectFailure(TunnelControl::return_not_ready,error.what());}
     const auto id=node_id(node);const auto disks=inventory([](const std::wstring&)->std::optional<bool>{return false;});
     eject_check(disks.errors.empty(),TunnelControl::return_failed,"Cannot prove destination volume inventory");
     std::optional<Disk> found;
@@ -195,17 +189,17 @@ void verify_generic_node(DEVINST node,unsigned port){
         }
     }
 }
-void eject_owned(ImportRunner& runner,unsigned port,std::uint16_t local,const Offer& offer,const std::string& serial){
-    eject_check(verified_import(runner,port,local,offer,serial),TunnelControl::return_identity,"Imported port identity changed; refusing eject");
-    const auto node=imported_node(port,offer,serial);const auto id=node_id(node);
-    if(offer.kind==DeviceKind::storage){const auto disk=owned_disk(offer,serial);
+void eject_owned(ImportRunner& runner,unsigned port,std::uint16_t local,const Offer& offer){
+    eject_check(verified_import(runner,port,local,offer),TunnelControl::return_identity,"Imported port identity changed; refusing eject");
+    const auto node=generic_node(port,offer);const auto id=node_id(node);
+    if(offer.kind==DeviceKind::storage){const auto disk=owned_disk(port,offer);
     for(auto volume:disk.volumes){
         if(volume.ends_with(L"\\"))volume.pop_back();Handle handle(CreateFileW(volume.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));
         eject_check(handle.value!=INVALID_HANDLE_VALUE,TunnelControl::return_flush,"Cannot open destination volume for flush");
         try{verify_volume_disk(handle.value,disk.disk_number);}catch(const std::exception& error){throw EjectFailure(TunnelControl::return_identity,error.what());}
         eject_check(FlushFileBuffers(handle.value),TunnelControl::return_flush,"Destination volume cannot be flushed");
     }}else verify_generic_node(node,port);
-    eject_check(verified_import(runner,port,local,offer,serial)&&imported_node(port,offer,serial)==node&&same(node_id(node),id),TunnelControl::return_identity,"USB destination changed before eject");
+    eject_check(verified_import(runner,port,local,offer)&&generic_node(port,offer)==node&&same(node_id(node),id),TunnelControl::return_identity,"USB destination changed before eject");
     PNP_VETO_TYPE veto=PNP_VetoTypeUnknown;wchar_t name[512]{};const auto result=CM_Request_Device_EjectW(node,&veto,name,512,0);
     if(result!=CR_SUCCESS){const auto detail="Windows refused device eject: CONFIGRET="+std::to_string(result)+", veto="+std::to_string(static_cast<unsigned>(veto));throw EjectFailure(result==CR_REMOVE_VETOED?TunnelControl::return_busy:TunnelControl::return_failed,detail.c_str());}
 }
@@ -301,15 +295,15 @@ void receive_storage_admitted(security::TlsStream& remote,std::atomic_bool& stop
     std::atomic_bool session_stop=false;
     std::jthread parent_cancel([&](std::stop_token token){while(!token.stop_requested()&&!session_stop.load()&&!stop.load())std::this_thread::sleep_for(std::chrono::milliseconds(25));if(stop.load())session_stop=true;});
 Cancellation cancellation(remote,session_stop);std::array<std::uint8_t,8> hello{};remote.read(hello,Clock::now()+std::chrono::seconds(15));
-    const auto negotiated=decode_greeting(hello,0);if(negotiated==DeviceKind::generic)(void)unique_ude_controller();
+    const auto negotiated=decode_greeting(hello,0);(void)unique_ude_controller();
     remote.write(greeting(2,negotiated),Clock::now()+std::chrono::seconds(5));std::array<std::uint8_t,64> packet{};remote.read(packet,Clock::now()+std::chrono::seconds(30));const auto offer=decode(packet);check(offer.kind==negotiated,"USB device kind changed after negotiation");
-    net::Options loopback{"127.0.0.1","",0,std::chrono::milliseconds(250)};net::TcpListener local_listener(loopback);const auto local_port=endpoint_port(local_listener.endpoints());const auto serial=virtual_serial();remote.write(control(3),Clock::now()+std::chrono::seconds(5));
+    net::Options loopback{"127.0.0.1","",0,std::chrono::milliseconds(250)};net::TcpListener local_listener(loopback);const auto local_port=endpoint_port(local_listener.endpoints());remote.write(control(3),Clock::now()+std::chrono::seconds(5));
     std::atomic_bool clean_eject=false,in_eject=false;std::atomic<TunnelControl> notice=TunnelControl::none;std::atomic_uint owned_port=0;
     // Construct before the worker so its destructor joins before port teardown.
     struct PortCleanup { std::function<void()> run; ~PortCleanup(){try{run();}catch(...){}} } port_cleanup{[&]{
         remote.cancel();
         if(const auto port=owned_port.load()){
-            try{if(offer.kind==DeviceKind::storage)runner->detach_interrupted(port,local_port,offer.bus,serial);else runner->detach_generic(port,local_port,offer.bus);report("USB_PORT_CLEANUP Session import port detached.");}
+            try{runner->detach_generic(port,local_port,offer.bus);report("USB_PORT_CLEANUP Session import port detached.");}
             catch(const std::exception& error){report("USB_PORT_CLEANUP "+clean(error.what()));}
         }
     }};
@@ -317,13 +311,13 @@ Cancellation cancellation(remote,session_stop);std::array<std::uint8_t,8> hello{
     // instead of replacing it with a secondary TLS cancellation/cleanup error.
     std::exception_ptr import_failure;
     std::jthread importer([&](std::stop_token token){try{
-        Com worker_com;const auto port=offer.kind==DeviceKind::storage?runner->attach(local_port,offer.bus,serial):runner->attach_generic(local_port,offer.bus);owned_port=port;
+        Com worker_com;const auto port=runner->attach_generic(local_port,offer.bus);owned_port=port;
         report("USB_WAITING Import port allocated; waiting for the owned USB device.");
         bool ready=false;std::string last_enumeration_error;
         auto next_probe=Clock::now();const auto enumeration_deadline=Clock::now()+std::chrono::seconds(30);
         while(!token.stop_requested()&&!session_stop.load()){
             if(!ready&&Clock::now()>=next_probe){
-                try{if(offer.kind==DeviceKind::storage)(void)owned_disk(offer,serial);else verify_generic_node(generic_node(port,offer),port);eject_check(verified_import(*runner,port,local_port,offer,serial),TunnelControl::return_identity,"Imported port identity changed during enumeration");ready=true;notice=TunnelControl::storage_ready;report("USB_STARTED receiving");}
+                try{if(offer.kind==DeviceKind::storage)(void)owned_disk(port,offer);else verify_generic_node(generic_node(port,offer),port);eject_check(verified_import(*runner,port,local_port,offer),TunnelControl::return_identity,"Imported port identity changed during enumeration");ready=true;notice=TunnelControl::storage_ready;report("USB_STARTED receiving");}
                 catch(const std::exception& error){const std::string detail=clean(error.what());if(detail!=last_enumeration_error){last_enumeration_error=detail;report("USB_ENUMERATING "+detail);}}
                 next_probe=Clock::now()+std::chrono::milliseconds(500);
                 if(!ready&&Clock::now()>=enumeration_deadline){
@@ -333,7 +327,7 @@ Cancellation cancellation(remote,session_stop);std::array<std::uint8_t,8> hello{
             }
             if(eject.exchange(false)){
                 in_eject=true;
-                try{eject_owned(*runner,port,local_port,offer,serial);clean_eject=true;in_eject=false;report("USB_EJECTED receiving");return;}
+                try{eject_owned(*runner,port,local_port,offer);clean_eject=true;in_eject=false;report("USB_EJECTED receiving");return;}
                 catch(const EjectFailure& error){in_eject=false;notice=error.reason;report(std::string(error.reason==TunnelControl::return_busy?"USB_EJECT_BUSY ":"USB_RETURN_FAILED ")+clean(error.what()));}
                 catch(const std::exception& error){in_eject=false;notice=TunnelControl::return_failed;report("USB_RETURN_FAILED "+clean(error.what()));}
             }
@@ -349,7 +343,7 @@ Cancellation cancellation(remote,session_stop);std::array<std::uint8_t,8> hello{
         const auto limit=Clock::now()+std::chrono::seconds(2);
         while(local_failure&&in_eject.load()&&!clean_eject.load()&&Clock::now()<limit)std::this_thread::sleep_for(std::chrono::milliseconds(10));
         return clean_eject.load();});const auto wait=Clock::now()+std::chrono::seconds(5);while(in_eject.load()&&!clean_eject.load()&&Clock::now()<wait)std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if(clean_eject.load()){remote.write(receipt(offer),Clock::now()+std::chrono::seconds(5));try{if(offer.kind==DeviceKind::storage)runner->detach_ejected(owned_port,local_port,offer.bus,serial);else runner->detach_generic(owned_port,local_port,offer.bus);owned_port=0;}catch(const std::exception& e){report("USB_PORT_CLEANUP "+std::string(e.what()));}}
+        if(clean_eject.load()){remote.write(receipt(offer),Clock::now()+std::chrono::seconds(5));try{runner->detach_generic(owned_port,local_port,offer.bus);owned_port=0;}catch(const std::exception& e){report("USB_PORT_CLEANUP "+std::string(e.what()));}}
         else report("USB_DISCONNECTED no clean eject receipt; source will revoke export and attempt local return");
     }catch(...){session_stop=true;importer.request_stop();importer.join();if(import_failure)std::rethrow_exception(import_failure);throw;}
     importer.request_stop();importer.join();if(import_failure)std::rethrow_exception(import_failure);

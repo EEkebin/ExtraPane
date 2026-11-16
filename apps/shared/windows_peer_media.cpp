@@ -58,7 +58,8 @@ struct WindowsPeerMediaAdapter::Impl {
     Factory factory;
     std::map<std::string,Source> sources;
     struct Shared {std::unique_ptr<Process> process;std::string pending;Kind kind;};
-    struct Row {peers::Grant grant;std::string resource,shared,pending;std::unique_ptr<Process> process;bool active=false;};
+    struct Row {peers::Grant grant;std::string resource,shared,pending;std::unique_ptr<Process> process;bool active=false;std::string detail;};
+    Diagnostics log;
     std::map<std::string,Shared> shared;
     std::map<std::uint64_t,Row> rows;
     explicit Impl(Factory f):factory(std::move(f)){if(!factory)fail("Missing process factory");}
@@ -108,6 +109,7 @@ void WindowsPeerMediaAdapter::stop(std::uint64_t id)noexcept{
     impl_->rows.erase(row);
     if(!sharedKey.empty() && std::none_of(impl_->rows.begin(),impl_->rows.end(),[&](const auto& item){return item.second.shared==sharedKey;})){auto source=impl_->shared.find(sharedKey);if(source!=impl_->shared.end()){source->second.process->stop();impl_->shared.erase(source);}}
 }
+void WindowsPeerMediaAdapter::diagnostics(Diagnostics log){impl_->log=std::move(log);}
 void WindowsPeerMediaAdapter::stop_all()noexcept{while(!impl_->rows.empty())stop(impl_->rows.begin()->first);for(auto& [key,source]:impl_->shared)if(source.process)source.process->stop();impl_->shared.clear();}
 std::vector<Event> WindowsPeerMediaAdapter::poll(){
     std::vector<Event> result;std::vector<std::uint64_t> ended;
@@ -123,12 +125,15 @@ std::vector<Event> WindowsPeerMediaAdapter::poll(){
     for(auto& [id,row]:impl_->rows)if(row.process){std::string reason;bool failed=!row.process->running();try{append_lines(row.pending,row.process->drain());for(const auto& line:lines(row.pending)){
         if(line.starts_with("VIDEO_RECEIVING")||line.starts_with("VIDEO_STARTED")||line.starts_with("SPEAKER_STARTED")||line.starts_with("USB_STARTED")){row.active=true;result.push_back({id,true,false,"Connected"});}
         if(line.starts_with("error:")||line.starts_with("USB_RETURN_FAILED")){failed=true;reason=diagnostic(line);}
-    }}catch(...){failed=true;}if(failed){ended.push_back(id);result.push_back({id,false,true,reason.empty()?"Native resource ended":reason});}}
+        // The helper explains a failed or interrupted transfer before it exits; keep that for the user.
+        if(line.starts_with("USB_NOT_READY")||line.starts_with("USB_REVOKING")||line.starts_with("USB_RECOVERY_REQUIRED")||line.starts_with("USB_RETURNED_INTERRUPTED"))row.detail=diagnostic(line.substr(line.find(' ')==line.npos?line.size():line.find(' ')+1));
+        if(row.grant.kind==Kind::usb&&impl_->log&&(line.starts_with("USB_")||line.starts_with("error:")))try{impl_->log("source",diagnostic(line));}catch(...){}
+    }}catch(...){failed=true;}if(failed){ended.push_back(id);result.push_back({id,false,true,!reason.empty()?reason:!row.detail.empty()?row.detail:"Native resource ended"});}}
     for(auto id:ended)stop(id);return result;
 }
 struct WindowsPeerReceiver::Impl {
     Factory factory;std::unique_ptr<Process> host;std::map<std::uint64_t,std::unique_ptr<Process>> brokers;
-    std::uint16_t port=0;std::uint64_t nextLease=0;std::string hostPending,initialCode;std::map<std::uint64_t,std::string> failures;
+    std::uint16_t port=0;std::uint64_t nextLease=0;std::string hostPending,initialCode,usbPending;std::map<std::uint64_t,std::string> failures;Diagnostics log;
     explicit Impl(Factory f):factory(std::move(f)){if(!factory)fail("Missing process factory");}
 };
 WindowsPeerReceiver::WindowsPeerReceiver(Factory f):impl_(std::make_unique<Impl>(std::move(f))){}
@@ -165,16 +170,20 @@ Admission WindowsPeerReceiver::issue(Kind kind,bool input,std::chrono::steady_cl
         const auto lease=++impl_->nextLease;impl_->brokers.emplace(lease,std::move(broker));return {lease,std::move(ticket)};
     }catch(...){if(broker)broker->stop();throw;}
 }
+void WindowsPeerReceiver::diagnostics(Diagnostics log){impl_->log=std::move(log);}
 void WindowsPeerReceiver::release(std::uint64_t lease)noexcept{const auto found=impl_->brokers.find(lease);if(found==impl_->brokers.end())return;found->second->stop();impl_->brokers.erase(found);}
 std::vector<std::uint64_t> WindowsPeerReceiver::poll(){
     impl_->failures.clear();std::vector<std::uint64_t> lost;bool hostLost=!running();
-    if(impl_->host){auto status=impl_->host->drain();wipe(status);}
+    if(impl_->host){auto status=impl_->host->drain();
+        // Import progress and failures are only reported here; without this the reason is lost.
+        if(impl_->log){impl_->usbPending+=status;for(;;){const auto end=impl_->usbPending.find('\n');if(end==impl_->usbPending.npos)break;auto line=impl_->usbPending.substr(0,end);impl_->usbPending.erase(0,end+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.starts_with("USB_")||line.starts_with("SERVER_SESSION_ERROR kind=usb"))try{impl_->log("receiver",diagnostic(line));}catch(...){}wipe(line);}if(impl_->usbPending.size()>4096){wipe(impl_->usbPending);impl_->usbPending.clear();}}
+        wipe(status);}
     for(auto& [id,broker]:impl_->brokers){auto status=broker->drain();const bool failed=hostLost||!broker->running()||status.find("error:")!=status.npos;if(failed){std::string reason="Native receiving component stopped unexpectedly";const auto error=status.find("error:");if(error!=status.npos)reason=diagnostic(status.substr(error,status.find('\n',error)-error));impl_->failures[id]=reason;lost.push_back(id);}wipe(status);}
     for(auto id:lost)release(id);return lost;
 }
 std::string WindowsPeerReceiver::failure(std::uint64_t lease)const{const auto found=impl_->failures.find(lease);return found==impl_->failures.end()?std::string{}:found->second;}
 bool WindowsPeerReceiver::running()const{return impl_->host&&impl_->host->running();}
 std::uint16_t WindowsPeerReceiver::port()const{return impl_->port;}
-void WindowsPeerReceiver::stop()noexcept{for(auto& [id,broker]:impl_->brokers)broker->stop();impl_->brokers.clear();if(impl_->host)impl_->host->stop();impl_->host.reset();wipe(impl_->hostPending);wipe(impl_->initialCode);impl_->port=0;}
+void WindowsPeerReceiver::stop()noexcept{wipe(impl_->usbPending);for(auto& [id,broker]:impl_->brokers)broker->stop();impl_->brokers.clear();if(impl_->host)impl_->host->stop();impl_->host.reset();wipe(impl_->hostPending);wipe(impl_->initialCode);impl_->port=0;}
 }
 

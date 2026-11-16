@@ -525,6 +525,13 @@ public final class PeerActivity extends Activity implements SurfaceHolder.Callba
         try{if(cameraWatching)getSystemService(android.hardware.camera2.CameraManager.class).unregisterAvailabilityCallback(cameraChanges);}catch(RuntimeException ignored){}cameraWatching=false;
         try{if(displayWatching)getSystemService(android.hardware.display.DisplayManager.class).unregisterDisplayListener(displayChanges);}catch(RuntimeException ignored){}displayWatching=false;
     }
+    /** Highest refresh rate the panel supports at its current size. The live rate follows
+     * adaptive refresh (60/120 Hz) and must not be treated as a display change. */
+    private int displayRefresh(){
+        Display display=getDisplay();float best=display.getRefreshRate();Display.Mode current=display.getMode();
+        for(Display.Mode mode:display.getSupportedModes())if(mode.getPhysicalWidth()==current.getPhysicalWidth()&&mode.getPhysicalHeight()==current.getPhysicalHeight())best=Math.max(best,mode.getRefreshRate());
+        return Math.max(1,Math.min(1000,Math.round(best)));
+    }
     private void refreshOffers(){
         Map<Integer,List<InventoryItem>> queried=new LinkedHashMap<>();
         queried.put(0,List.of(new InventoryItem("display","This phone's display",0,null)));
@@ -532,7 +539,7 @@ public final class PeerActivity extends Activity implements SurfaceHolder.Callba
         try{List<InventoryItem> rows=new ArrayList<>();for(SpeakerSession.Choice choice:SpeakerSession.choices(this))rows.add(new InventoryItem("speaker:"+choice.id(),choice.label(),4,choice));queried.put(4,rows);}catch(RuntimeException ignored){}
         try{List<InventoryItem> rows=new ArrayList<>();for(MicrophoneCapture.Choice choice:MicrophoneCapture.choices(this))rows.add(new InventoryItem("microphone:"+choice.id(),choice.label(),2,choice));queried.put(2,rows);}catch(RuntimeException ignored){}
         Map<Integer,List<InventoryItem>> next=InventorySnapshots.merge(inventorySnapshots,queried);
-        Point size=new Point();getDisplay().getRealSize(size);String display=size.x+" x "+size.y+" / "+Math.round(getDisplay().getRefreshRate())+" Hz";
+        Point size=new Point();getDisplay().getRealSize(size);String display=size.x+" x "+size.y+" / "+displayRefresh()+" Hz";
         String permissions=checkSelfPermission(Manifest.permission.CAMERA)+":"+checkSelfPermission(Manifest.permission.RECORD_AUDIO);
         boolean changed=!next.equals(inventorySnapshots)||!display.equals(inventoryDisplay)||!permissions.equals(inventoryPermissions)||inventoryDirty;
         if(!changed){updateOfferStates();return;}
@@ -552,7 +559,7 @@ public final class PeerActivity extends Activity implements SurfaceHolder.Callba
     private boolean allowed(Offered item){return sharePolicy.allowed(item.policyKey(),available(item));}
     private void updateSharingControls(){sharing.setVisibility(!providerSessions.all().isEmpty()?View.VISIBLE:View.GONE);sharing.setEnabled(true);}
     private void publishSelected()throws java.io.IOException{
-        ArrayList<String[]> rows=new ArrayList<>();Point size=new Point();getDisplay().getRealSize(size);int hz=Math.max(1,Math.min(1000,Math.round(getDisplay().getRefreshRate())));
+        ArrayList<String[]> rows=new ArrayList<>();Point size=new Point();getDisplay().getRealSize(size);int hz=displayRefresh();
         for(Offered item:offered.values())if(allowed(item)){int width=item.kind()==0?size.x:0,height=item.kind()==0?size.y:0;rows.add(new String[]{item.id(),item.label(),""+item.kind(),"true",item.kind()==0&&inputAllowed.isChecked()?"true":"false",""+width,""+height,item.kind()==0?""+hz:"0",""});}
         peers.offers(rows.toArray(new String[0][]));
     }
@@ -624,7 +631,7 @@ public final class PeerActivity extends Activity implements SurfaceHolder.Callba
         else if(item.kind()==2){if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){ended(event,"Microphone permission was withdrawn");return;}MicrophoneSession session=new MicrophoneSession(this,"127.0.0.1",port,"",null,credential,(MicrophoneCapture.Choice)item.source(),new MicrophoneSession.Listener(){public void status(String text){}public void connected(){handler.post(()->{if(activeRows.containsKey(key))status("Microphone connected");});}public void ended(String reason){PeerActivity.this.ended(event,reason);}});cancellations.put(key,session::cancel);session.start();}
         else if(item.kind()==4){SpeakerSession session=new SpeakerSession(this,"127.0.0.1",port,"",null,credential,(SpeakerSession.Choice)item.source(),new SpeakerSession.Listener(){public void status(String text){}public void connected(){handler.post(()->{if(activeRows.containsKey(key))status("Speakers connected");});}public void ended(String reason){PeerActivity.this.ended(event,reason);}});cancellations.put(key,session::cancel);session.start();}
     }
-    private void startDisplay(){if(pendingDisplay==null||!surfaceReady)return;String[] event=pendingDisplay;pendingDisplay=null;String credential=event[13];event[13]="";if(displayEvent!=null)displayEvent[13]="";Point size=new Point();getDisplay().getRealSize(size);int w=Integer.parseInt(event[10]),h=Integer.parseInt(event[11]),hz=Integer.parseInt(event[12]);if(w==0){w=size.x;h=size.y;hz=Math.max(1,Math.min(360,Math.round(getDisplay().getRefreshRate())));}final boolean controls=event[14].equals("true")||event[14].equals("1");
+    private void startDisplay(){if(pendingDisplay==null||!surfaceReady)return;String[] event=pendingDisplay;pendingDisplay=null;String credential=event[13];event[13]="";if(displayEvent!=null)displayEvent[13]="";Point size=new Point();getDisplay().getRealSize(size);int w=Integer.parseInt(event[10]),h=Integer.parseInt(event[11]),hz=Integer.parseInt(event[12]);if(w==0){w=size.x;h=size.y;hz=Math.min(360,displayRefresh());}final boolean controls=event[14].equals("true")||event[14].equals("1");
         ClientSession session=new ClientSession("127.0.0.1","",null,surface.getHolder().getSurface(),w,h,hz,controls?15:0,0,inputQueue,new ClientSession.Listener(){public void status(String message){}public void connected(){handler.post(()->{if(!key(event).equals(displayKey)||!foreground||!sharingLifecycle.listening())return;videoActive=true;input.enable(controls);surface.requestFocus();status("Display connected");});}public void format(int width,int height,int caps,String decoder){handler.post(()->{streamWidth=width;streamHeight=height;fitVideo();});}public void statistics(String text){}public void ended(String reason){PeerActivity.this.ended(event,reason);}},Integer.parseInt(event[6]),credential,true);cancellations.put(key(event),session::cancel);session.start();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event){if(videoActive&&!drawerOpen&&surface.hasFocus()&&event.getKeyCode()!=KeyEvent.KEYCODE_BACK&&input.key(event))return true;return super.dispatchKeyEvent(event);}

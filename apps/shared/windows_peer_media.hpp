@@ -36,6 +36,8 @@ struct Source {
     bool mirror=false;
 };
 struct Event {std::uint64_t grant=0;bool active=false,ended=false;std::string detail;};
+// Receives credential-filtered USB lifecycle lines ("source" or "receiver" role).
+using Diagnostics=std::function<void(const std::string& role,const std::string& line)>;
 class WindowsPeerMediaAdapter {
     struct Impl;std::unique_ptr<Impl> impl_;
 public:
@@ -48,6 +50,7 @@ public:
     void stop(std::uint64_t grant)noexcept;
     void stop_all()noexcept;
     std::vector<Event> poll();
+    void diagnostics(Diagnostics);
 };
 struct Admission {std::uint64_t lease=0;std::string credential;};
 class WindowsPeerReceiver {
@@ -62,6 +65,7 @@ public:
     // send the local six-digit broker code or expose it in UI/logs.
     Admission issue(peers::Kind,bool input,std::chrono::steady_clock::time_point deadline);
     void release(std::uint64_t lease)noexcept;
+    void diagnostics(Diagnostics);
     // Drain native status regularly; returned leases lost admission control and
     // their media bridges must be closed by the owner.
     std::vector<std::uint64_t> poll();

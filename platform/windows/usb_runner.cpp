@@ -310,7 +310,7 @@ public:
 };
 class NativeImportRunner final:public ImportRunner {
     fs::path exe_;
-    unsigned owned_=0;std::uint16_t local_=0;std::string bus_,serial_;
+    unsigned owned_=0;std::uint16_t local_=0;std::string bus_;
 public:
     Availability ready()override{
         try{
@@ -325,40 +325,19 @@ public:
         auto output=command(exe_,{L"--tcp-port",std::to_wstring(port),L"attach",L"--remote",L"127.0.0.1",L"--bus-id",as_wide(bus),L"--once",L"--terse"});
         while(!output.empty()&&(output.back()=='\r'||output.back()=='\n'))output.pop_back();
         check(!output.empty()&&output.size()<=3&&std::all_of(output.begin(),output.end(),[](char c){return c>='0'&&c<='9';}),"USB attach returned no exact owned port");
-        const auto value=std::stoul(output);check(value>=1&&value<=255,"Invalid owned USB port");owned_=static_cast<unsigned>(value);local_=port;bus_=bus;serial_.clear();return owned_;
+        const auto value=std::stoul(output);check(value>=1&&value<=255,"Invalid owned USB port");owned_=static_cast<unsigned>(value);local_=port;bus_=bus;return owned_;
     }
     bool verify_owned_generic(unsigned port,std::uint16_t local,const std::string& bus,bool active=true)override{
-        if(!owned_||port!=owned_||local!=local_||bus!=bus_||!serial_.empty())return false;
+        if(!owned_||port!=owned_||local!=local_||bus!=bus_)return false;
         return matches_generic_import_port(command(exe_,{L"port",std::to_wstring(port)}),port,local,bus,active);
     }
     void detach_generic(unsigned port,std::uint16_t local,const std::string& bus)override{
-        check(owned_&&port==owned_&&local==local_&&bus==bus_&&serial_.empty(),"Generic USB attachment ownership changed; preserved");
+        check(owned_&&port==owned_&&local==local_&&bus==bus_,"Generic USB attachment ownership changed; preserved");
         bool absent=false;const auto state=command(exe_,{L"port",std::to_wstring(port)},&absent);
         // Successful native PnP eject may already destroy the import port.
         // Only the pinned client's exact no-such-port result is idempotent.
         if(absent){owned_=0;return;}
         check(matches_generic_import_port(state,port,local,bus,false),"Generic USB attachment ownership changed; preserved");
-        command(exe_,{L"detach",L"--port",std::to_wstring(port)});owned_=0;
-    }
-    unsigned attach(std::uint16_t port,const std::string& bus,const std::string& serial)override{
-        check(!owned_&&port&&bus_valid(bus)&&serial.size()==15&&std::all_of(serial.begin(),serial.end(),[](char c){return (c>='0'&&c<='9')||(c>='A'&&c<='Z');}),"Invalid USB attachment scope");const auto state=ready();check(state.available,state.reason.c_str());
-        auto output=command(exe_,{L"--tcp-port",std::to_wstring(port),L"attach",L"--remote",L"127.0.0.1",L"--bus-id",as_wide(bus),L"--serial",as_wide(serial),L"--once",L"--terse"});
-        while(!output.empty()&&(output.back()=='\r'||output.back()=='\n'))output.pop_back();check(!output.empty()&&output.size()<=3&&std::all_of(output.begin(),output.end(),[](char c){return c>='0'&&c<='9';}),"USB attach returned no exact owned port");const auto value=std::stoul(output);check(value>=1&&value<=255,"Invalid owned USB port");owned_=static_cast<unsigned>(value);local_=port;bus_=bus;serial_=serial;return owned_;
-    }
-    bool verify_owned(unsigned port,std::uint16_t local,const std::string& bus,const std::string& serial)override{
-        if(!owned_||port!=owned_||local!=local_||bus!=bus_||serial!=serial_)return false;
-        const auto output=command(exe_,{L"port",std::to_wstring(port)});
-        return matches_import_port(output,port,local,bus,serial,true);
-    }
-    void detach_ejected(unsigned port,std::uint16_t local,const std::string& bus,const std::string& serial)override{
-        check(verify_owned(port,local,bus,serial),"USB port no longer belongs to this session");command(exe_,{L"detach",L"--port",std::to_wstring(port)});owned_=0;
-    }
-    void detach_interrupted(unsigned port,std::uint16_t local,const std::string& bus,const std::string& serial)override{
-        check(owned_&&port==owned_&&local==local_&&bus==bus_&&serial==serial_,"Interrupted USB detach does not match this process's exact attachment");
-        const auto output=command(exe_,{L"port",std::to_wstring(port)});
-        // Error/disconnected descriptions may vary; exact original port,
-        // loopback URI and per-attachment nonce remain mandatory.
-        check(matches_import_port(output,port,local,bus,serial,false),"Interrupted import identity is absent or ambiguous; refusing detach");
         command(exe_,{L"detach",L"--port",std::to_wstring(port)});owned_=0;
     }
 };

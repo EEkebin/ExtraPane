@@ -30,5 +30,12 @@ final class PeerBeacon implements AutoCloseable {
         worker.scheduleAtFixedRate(()->{synchronized(this){if(closed)return;try{send(peers.announcement(port,sequence++));}catch(IOException ignored){/* Direct address connections remain available. */}}},0,3,TimeUnit.SECONDS);
     }
     private void send(byte[] bytes)throws IOException{IOException last=null;boolean sent=false;for(MulticastSocket socket:sockets)try{socket.send(new DatagramPacket(bytes,bytes.length,destination));sent=true;}catch(IOException e){last=e;}if(!sent&&last!=null)throw last;}
-    public synchronized void close(){if(closed)return;closed=true;worker.shutdownNow();try{send(peers.withdrawal(sequence++));}catch(IOException ignored){}for(MulticastSocket socket:sockets)socket.close();}
+    /** Called from the UI thread on pause. Android forbids network I/O there, so the
+     * withdrawal datagram is sent by the worker, which then closes the sockets. */
+    public synchronized void close(){
+        if(closed)return;closed=true;
+        Runnable finish=()->{synchronized(this){try{send(peers.withdrawal(sequence++));}catch(Exception ignored){/* Announcements simply expire. */}for(MulticastSocket socket:sockets)socket.close();}};
+        try{worker.execute(finish);}catch(RuntimeException rejected){for(MulticastSocket socket:sockets)socket.close();}
+        worker.shutdown();
+    }
 }
