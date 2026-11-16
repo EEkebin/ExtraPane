@@ -150,7 +150,12 @@ public final class PeerActivity extends Activity implements SurfaceHolder.Callba
         @Override public void draw(Canvas canvas){canvas.save();canvas.translate(getBounds().left,getBounds().top);canvas.scale(getBounds().width()/24f,getBounds().height()/24f);paint.setColor(ACCENT);paint.setStrokeWidth(1.8f);paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeJoin(Paint.Join.ROUND);paint.setStyle(Paint.Style.STROKE);
             switch(type){
                 case "power" -> {paint.setColor(TEXT);canvas.drawArc(4,5,20,21,-50,280,false,paint);canvas.drawLine(12,3,12,12,paint);}
-                case "refresh" -> {canvas.drawArc(4,4,20,20,-55,290,false,paint);canvas.drawLine(20,3,20,9,paint);canvas.drawLine(14,9,20,9,paint);}
+                case "refresh" -> {
+                    // Clockwise arc with its arrowhead at the arc's end, pointing along the turn.
+                    canvas.drawArc(4,4,20,20,-55,290,false,paint);
+                    double end=Math.toRadians(235),back=end+Math.PI*1.5;float tx=(float)(12+8*Math.cos(end)),ty=(float)(12+8*Math.sin(end));
+                    for(double side:new double[]{-0.6,0.6})canvas.drawLine(tx,ty,(float)(tx+4.5*Math.cos(back+side)),(float)(ty+4.5*Math.sin(back+side)),paint);
+                }
                 case "menu" -> {canvas.drawLine(4,6,20,6,paint);canvas.drawLine(4,12,20,12,paint);canvas.drawLine(4,18,20,18,paint);}
                 case "chevron" -> {canvas.drawLine(9,5,16,12,paint);canvas.drawLine(16,12,9,19,paint);}
                 case "Monitors", "Devices" -> {canvas.drawRoundRect(3,4,21,16,2,2,paint);canvas.drawLine(12,16,12,21,paint);canvas.drawLine(8,21,16,21,paint);}
