@@ -6,6 +6,7 @@
 #include <thread>
 #ifdef _WIN32
 #include "windows_child.hpp"
+#include <utility>
 #endif
 namespace extrapane::windows_peer {
 std::vector<std::string> native_arguments(const Command& command,std::uint32_t parent_pid){auto args=command.arguments;if(command.parent_watch&&!command.elevated){if(!parent_pid)throw std::invalid_argument("Missing launcher identity");args.insert(args.end(),{"--parent-pid",std::to_string(parent_pid)});}return args;}
@@ -48,6 +49,7 @@ public:
     std::string drain()override{return child_.drain();}
     bool running()const override{return child_.process&&WaitForSingleObject(child_.process,0)==WAIT_TIMEOUT;}
     void stop()noexcept override{child_.stop();}
+    std::string final_output()override{return std::exchange(child_.final_output,{});}
 };
 #endif
 }
@@ -103,7 +105,14 @@ bool WindowsPeerMediaAdapter::start(const peers::Grant& grant,const peers::rpc::
 }
 void WindowsPeerMediaAdapter::stop(std::uint64_t id)noexcept{
     auto row=impl_->rows.find(id);if(row==impl_->rows.end())return;
-    if(row->second.process)row->second.process->stop();
+    if(row->second.process){
+        row->second.process->stop();
+        // A USB return happens while stop() waits; record how it ended.
+        if(row->second.grant.kind==Kind::usb&&impl_->log)try{
+            auto pending=row->second.pending+row->second.process->final_output()+"\n";
+            for(const auto& line:lines(pending))if(line.starts_with("USB_")||line.starts_with("error:"))impl_->log("source",diagnostic(line));
+        }catch(...){}
+    }
     const auto sharedKey=row->second.shared;
     if(!sharedKey.empty()){const auto source=impl_->shared.find(sharedKey);if(source!=impl_->shared.end())try{source->second.process->write("REMOVE\t"+std::to_string(id)+"\n");}catch(...){}}
     impl_->rows.erase(row);

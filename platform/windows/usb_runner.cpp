@@ -170,6 +170,19 @@ ReturnState return_state(const GenericLease& lease){
 }
 class NativeRunner final:public HostRunner {
     Process server_;HANDLE claim_=nullptr;std::wstring instance_,owned_;fs::path exe_;std::optional<GenericLease> generic_;
+    // In-memory return identity for a storage export (no durable lease): the
+    // physical parent/port recorded before binding authorize only a restart
+    // of this exact VBoxUSB stub.
+    std::optional<GenericLease> storage_;
+    void restart_stub(const GenericLease& lease){
+        auto returned=return_state(lease);if(!returned.stub)return;
+        wchar_t system[MAX_PATH]{};check(GetSystemDirectoryW(system,MAX_PATH)>0,"System directory unavailable");
+        check(return_state(lease).stub,"USB return identity changed before restart");
+        command(fs::path(system)/L"pnputil.exe",{L"/restart-device",stub_id(lease)});
+        const auto deadline=GetTickCount64()+5000;
+        do{returned=return_state(lease);if(returned.ready||returned.absent)return;Sleep(25);}while(GetTickCount64()<deadline);
+        throw std::runtime_error("USB source driver has not returned after restarting its export stub");
+    }
     template<class F>Availability attempt(F&& f){try{f();return {true,{}};}catch(const winrt::hresult_error&){return {false,"Malformed USB backend data or missing Windows JSON runtime"};}catch(const std::exception& e){return {false,e.what()};}}
     void no_server(){Handle mutex(OpenMutexW(SYNCHRONIZE,FALSE,L"Global\\usbipd-{A8256F62-728F-49B0-82BB-E5E48F83D28F}"));if(mutex.value)throw std::runtime_error("An independent USB host service is running; leave it unchanged and stop it explicitly before sharing");check(GetLastError()==ERROR_FILE_NOT_FOUND,"Cannot verify USB host service ownership");}
     void check_absent(const std::wstring& instance,const std::wstring& binding,bool allow_binding){
@@ -192,8 +205,12 @@ public:
         for(const auto& value:list){auto item=value.GetObject();HostDevice device;device.instance_id=text(item,L"InstanceId");device.bus_id=winrt::to_string(text(item,L"BusId"));device.binding_id=text(item,L"PersistedGuid");if(!device.binding_id.empty())device.binding_id=canonical_guid(device.binding_id);device.forced=item.GetNamedBoolean(L"IsForced");device.attached=!text(item,L"ClientIPAddress").empty()||!registry_binding(device.instance_id,true).empty();check(instance_valid(device.instance_id)&&(device.bus_id.empty()||bus_valid(device.bus_id))&&ids.insert(device.instance_id).second,"Malformed or duplicate USB identity");if(!device.binding_id.empty()){GUID guid{};check(SUCCEEDED(CLSIDFromString(device.binding_id.c_str(),&guid)),"Malformed USB binding GUID");}output.push_back(std::move(device));}return output;
     }
     Availability reserve(const std::wstring& instance)override{return attempt([&]{check(!claim_&&instance_valid(instance),"Invalid USB claim");const auto ready_state=ready();check(ready_state.available,ready_state.reason.c_str());no_server();auto normalized=instance;std::transform(normalized.begin(),normalized.end(),normalized.begin(),[](wchar_t c){return static_cast<wchar_t>(towupper(c));});const auto bytes=std::span(reinterpret_cast<const unsigned char*>(normalized.data()),normalized.size()*sizeof(wchar_t));const auto name=L"Global\\ExtraPane.UsbSource."+sha256(bytes);const auto handle=CreateMutexW(nullptr,FALSE,name.c_str());check(handle!=nullptr,"Cannot reserve selected USB source");if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(handle);throw std::runtime_error("Selected USB source is owned by another session");}claim_=handle;instance_=instance;});}
-    Availability bind(const std::string& bus)override{return attempt([&]{check(claim_&&bus_valid(bus)&&owned_.empty(),"USB claim missing or already bound");no_server();const auto all=devices();const auto found=std::find_if(all.begin(),all.end(),[&](const HostDevice& d){return same(d.instance_id,instance_)&&d.bus_id==bus;});check(found!=all.end()&&found->binding_id.empty()&&!found->attached&&!found->forced&&registry_binding(instance_).empty(),"Selected USB identity changed or belongs to another binding");command(exe_,{L"extrapane-bind",L"--busid",as_wide(bus),L"--instance-id",instance_});owned_=registry_binding(instance_);check(!owned_.empty(),"USB bind did not produce an owned registry identity");});}
-    Availability unbind(const std::wstring& guid)override{return attempt([&]{check(claim_&&!owned_.empty()&&same(canonical_guid(guid),owned_)&&same(registry_binding(instance_),owned_),"Refusing to remove an unowned USB binding");check(!running(),"Stop the owned exporter before unbinding");command(exe_,{L"unbind",L"--guid",owned_});check(registry_binding(instance_).empty(),"Owned USB binding was not removed");owned_.clear();});}
+    Availability bind(const std::string& bus)override{return attempt([&]{check(claim_&&bus_valid(bus)&&owned_.empty(),"USB claim missing or already bound");no_server();const auto all=devices();const auto found=std::find_if(all.begin(),all.end(),[&](const HostDevice& d){return same(d.instance_id,instance_)&&d.bus_id==bus;});check(found!=all.end()&&found->binding_id.empty()&&!found->attached&&!found->forced&&registry_binding(instance_).empty(),"Selected USB identity changed or belongs to another binding");DEVINST physical=0;check(present_node(instance_,physical),"USB source disappeared before binding");const auto parent=node_parent(physical);const auto port=node_port(physical);command(exe_,{L"extrapane-bind",L"--busid",as_wide(bus),L"--instance-id",instance_});owned_=registry_binding(instance_);check(!owned_.empty(),"USB bind did not produce an owned registry identity");storage_=GenericLease{owned_,instance_,bus,parent,port};if(!valid_generic_lease(*storage_))storage_.reset();});}
+    Availability unbind(const std::wstring& guid)override{return attempt([&]{check(claim_&&!owned_.empty()&&same(canonical_guid(guid),owned_)&&same(registry_binding(instance_),owned_),"Refusing to remove an unowned USB binding");check(!running(),"Stop the owned exporter before unbinding");command(exe_,{L"unbind",L"--guid",owned_});check(registry_binding(instance_).empty(),"Owned USB binding was not removed");owned_.clear();
+        // Removing the binding can leave the VBoxUSB stub stuck in removal (problem 21),
+        // so the source never reloads its own driver. Restart only that exact stub.
+        // Best effort: a source that does not return is caught by the restore checks.
+        if(storage_){const auto lease=*storage_;storage_.reset();try{restart_stub(lease);}catch(...){}}});}
     Availability bind_generic(const std::string& bus)override{return attempt([&]{
         check(claim_&&bus_valid(bus)&&owned_.empty()&&!generic_,"Generic USB claim missing or already bound");no_server();
         const auto all=devices();const auto found=std::find_if(all.begin(),all.end(),[&](const HostDevice& d){return same(d.instance_id,instance_)&&d.bus_id==bus;});
@@ -297,15 +314,16 @@ public:
     });}
     Availability start(const std::wstring& instance,const std::string& bus,std::uint16_t port)override{auto result=attempt([&]{check(claim_&&same(instance,instance_)&&bus_valid(bus)&&port&&!running()&&!owned_.empty()&&same(registry_binding(instance_),owned_),"USB export has no exact owned binding");no_server();exe_=verified_executable();start_host_driver();server_.start(exe_,{L"server",L"usbipd:Port="+std::to_wstring(port),L"usbipd:AllowedBusId="+as_wide(bus),L"usbipd:AllowedInstanceId="+instance,L"Logging:LogLevel:Default=None"});std::string output;const auto deadline=GetTickCount64()+15000;while(server_.running()&&GetTickCount64()<deadline){output+=server_.drain();check(output.size()<=1024*1024,"USB exporter output exceeded limit");if(output.find("USBIPD_LOOPBACK_READY")!=std::string::npos)return;Sleep(25);}output+=server_.drain();server_.stop();auto detail=output.substr(0,2048);for(auto& c:detail)if(static_cast<unsigned char>(c)<32)c=' ';throw std::runtime_error("Private USB exporter did not confirm loopback readiness: "+detail);});if(!result.available)server_.stop();return result;}
     void stop()noexcept override{
-        if(generic_&&server_.running()){
+        const GenericLease* lease=generic_?&*generic_:storage_?&*storage_:nullptr;
+        if(lease&&server_.running()){
             // The caller closes its loopback stream first. Do not kill the
             // exporter during upstream's remove/sleep/cycle/restart finally.
             const auto deadline=GetTickCount64()+5000;
-            try{while(server_.running()&&GetTickCount64()<deadline){server_.drain();const auto returned=return_state(*generic_);if(returned.ready)break;Sleep(25);}}catch(...){}
+            try{while(server_.running()&&GetTickCount64()<deadline){server_.drain();const auto returned=return_state(*lease);if(returned.ready)break;Sleep(25);}}catch(...){}
         }
         server_.stop();
     }
-    void release()noexcept override{if(claim_){CloseHandle(claim_);claim_=nullptr;}instance_.clear();/* Binding deliberately retained for explicit recovery if unbind was not safe. */}
+    void release()noexcept override{if(claim_){CloseHandle(claim_);claim_=nullptr;}instance_.clear();storage_.reset();/* Binding deliberately retained for explicit recovery if unbind was not safe. */}
     bool running()const noexcept override{return server_.running();}
 };
 class NativeImportRunner final:public ImportRunner {

@@ -14,6 +14,13 @@
   serial override; the serial-scoped import entry points were removed.
 - [x] The peer workspace logs USB lifecycle lines to `usb.log` and surfaces the
   source helper's reason instead of "Native resource ended".
+- [x] Hardware retest (pre.128.1, 2026-11-16): a SanDisk 3.2Gen1 (`0781:55A9`) now
+  imports on the receiver. After stopping it from the receiver, the laptop source
+  kept its VBoxUSB stub in problem 21 (removal pending) with no binding or
+  journal left, so the drive never returned. Storage exports now get the same
+  handling as HID/audio: wait up to 5 s for upstream handback before stopping the
+  exporter, and `pnputil /restart-device` the exact stub (parent/port/VBoxUSB
+  checked) after unbinding. A stopped helper's final `USB_` lines are now logged.
 - [ ] Not yet compiled for Android or Windows (no SDK/compiler on the
   development PC after its reinstall); CI must build both. Flash-drive import,
   eject and return need a hardware retest, and lock/unlock needs a retest on

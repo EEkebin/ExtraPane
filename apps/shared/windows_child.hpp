@@ -45,6 +45,8 @@ struct Child
 {
     HANDLE process = nullptr, read = nullptr;
     bool service=false,graceful_control=false,storage_cleanup=false;
+    // Output written while stop() waited for a graceful exit (bounded).
+    std::string final_output;
     Child() = default;
     Child(const Child &) = delete;
     Child &operator=(const Child &) = delete;
@@ -84,6 +86,7 @@ struct Child
         }
         if (read)
         {
+            try { final_output = drain(); } catch (...) {}
             CloseHandle(read);
             read = nullptr;
         }

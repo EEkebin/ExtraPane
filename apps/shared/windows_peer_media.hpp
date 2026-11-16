@@ -23,6 +23,8 @@ public:
     virtual std::string drain()=0;
     virtual bool running()const=0;
     virtual void stop()noexcept=0;
+    // Lines the process wrote while stop() waited for it to exit.
+    virtual std::string final_output(){return {};}
 };
 using Factory=std::function<std::unique_ptr<Process>()>;
 #ifdef _WIN32
